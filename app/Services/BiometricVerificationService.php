@@ -28,10 +28,7 @@ class BiometricVerificationService
         try {
             $response = Http::acceptJson()
                 ->connectTimeout(5)
-                //->withToken(config('services.biometric.token'))
-                ->withHeaders([
-                    'X-API-Key' => config('services.biometric.token'),
-                ])
+                ->withToken(config('services.biometric.token'))
                 ->timeout(120)
                 ->attach('selfie', $selfie, 'selfie.'.$this->extension($selfieMime), ['Content-Type' => $selfieMime])
                 ->attach('nin_photo', $ninPhoto, 'nin-photo.'.$this->extension($ninPhotoMime), ['Content-Type' => $ninPhotoMime])

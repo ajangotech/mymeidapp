@@ -20,9 +20,9 @@ app = FastAPI(title="MEIDSystem biometric verifier")
 
 def authorize(authorization: str | None) -> None:
     expected = os.environ.get("FACE_VERIFICATION_TOKEN", "")
-    if not expected or not authorization or not authorization.startswith("Bearer "):
+    if not expected or not authorization or not authorization.startswith("X-API-Key "):
         raise HTTPException(status_code=401, detail="Invalid biometric service token.")
-    supplied = authorization.removeprefix("Bearer ").strip()
+    supplied = authorization.removeprefix("X-API-Key ").strip()
     if not hmac.compare_digest(supplied, expected):
         raise HTTPException(status_code=401, detail="Invalid biometric service token.")
 
