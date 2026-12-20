@@ -1,5 +1,6 @@
 deepface>=0.0.93,<0.1
 fastapi>=0.115,<1
+av>=14,<17
 numpy>=1.26,<3
 opencv-python-headless>=4.10,<5
 python-multipart>=0.0.20,<1

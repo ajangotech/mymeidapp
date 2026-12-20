@@ -2,10 +2,8 @@
 import os
 import hmac
 import logging
-import tempfile
 import time
 
-from pathlib import Path
 from typing import Annotated
 
 import cv2
@@ -28,6 +26,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from starlette.concurrency import run_in_threadpool
+
+if __package__:
+    from .video import VideoDecodeError, decode_video_samples
+else:
+    from video import VideoDecodeError, decode_video_samples
 
 
 # =========================================================
@@ -202,91 +205,24 @@ def decode_image(data: bytes) -> np.ndarray:
 def inspect_liveness(
     video_data: bytes,
 ) -> dict:
-
-    temporary_path = None
-    capture = None
-
     try:
-
-        with tempfile.NamedTemporaryFile(
-            suffix=".webm",
-            delete=False,
-        ) as temporary_file:
-
-            temporary_file.write(video_data)
-            temporary_path = temporary_file.name
-
-        capture = cv2.VideoCapture(temporary_path)
-
-        if not capture.isOpened():
-            raise HTTPException(
-                status_code=422,
-                detail="Unable to process the liveness video. Unsupported or corrupted video.",
-            )
-
-        frame_count = int(
-            capture.get(cv2.CAP_PROP_FRAME_COUNT)
+        sampled_frames, duration, frame_count = decode_video_samples(
+            video_data,
+            SAMPLE_FRAME_POSITIONS,
+            MIN_VIDEO_SECONDS,
+            MAX_VIDEO_SECONDS,
         )
-
-        fps = float(
-            capture.get(cv2.CAP_PROP_FPS)
-        )
-
-        if (
-            frame_count <= 0
-            or not np.isfinite(fps)
-            or fps <= 0
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="Invalid liveness video metadata.",
-            )
-
-        duration = frame_count / fps
 
         logger.info(
-            "Liveness video metadata: frames=%s duration=%.2f",
+            "Liveness video decoded: frames=%s duration=%.2f",
             frame_count,
             duration,
         )
 
-        if not MIN_VIDEO_SECONDS <= duration <= MAX_VIDEO_SECONDS:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"Liveness video must be between "
-                    f"{MIN_VIDEO_SECONDS} and {MAX_VIDEO_SECONDS} seconds."
-                ),
-            )
-
-        sampled_frames = []
-
-        for position in SAMPLE_FRAME_POSITIONS:
-
-            frame_number = min(
-                frame_count - 1,
-                int(frame_count * position),
-            )
-
-            capture.set(
-                cv2.CAP_PROP_POS_FRAMES,
-                frame_number,
-            )
-
-            success, frame = capture.read()
-
-            if not success or frame is None:
-                raise HTTPException(
-                    status_code=422,
-                    detail="Unable to read the required video frames.",
-                )
-
-            sampled_frames.append(frame)
-
         face_widths = []
         face_heights = []
 
-        for index, frame in enumerate(sampled_frames):
+        for frame in sampled_frames:
 
             try:
 
@@ -356,13 +292,15 @@ def inspect_liveness(
             "reason": "Basic liveness checks passed.",
         }
 
+    except VideoDecodeError as exception:
+        logger.warning("Liveness video rejected: %s", exception)
+        raise HTTPException(
+            status_code=422,
+            detail=str(exception),
+        ) from exception
+
     finally:
-
-        if capture is not None:
-            capture.release()
-
-        if temporary_path and os.path.exists(temporary_path):
-            os.remove(temporary_path)
+        del video_data
 
 
 # =========================================================
