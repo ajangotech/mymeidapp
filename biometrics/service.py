@@ -1,8 +1,15 @@
 
+import asyncio
 import os
 import hmac
 import logging
 import time
+
+os.environ["DEEPFACE_BACKEND_ENGINE"] = "onnx"
+os.environ["DEEPFACE_ONNX_PROVIDERS"] = "cpu"
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
 
 from typing import Annotated
 
@@ -43,6 +50,8 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger("meid.biometrics")
+cv2.setNumThreads(1)
+INFERENCE_SEMAPHORE = asyncio.Semaphore(1)
 
 
 # =========================================================
@@ -64,6 +73,7 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_VIDEO_BYTES = 20 * 1024 * 1024
 
 MAX_IMAGE_DIMENSION = 4096
+MAX_INFERENCE_DIMENSION = 1024
 
 MIN_VIDEO_SECONDS = 3
 MAX_VIDEO_SECONDS = 10
@@ -198,6 +208,20 @@ def decode_image(data: bytes) -> np.ndarray:
     return image
 
 
+def resize_for_inference(image: np.ndarray) -> np.ndarray:
+    height, width = image.shape[:2]
+    largest_dimension = max(height, width)
+    if largest_dimension <= MAX_INFERENCE_DIMENSION:
+        return image
+
+    scale = MAX_INFERENCE_DIMENSION / largest_dimension
+    return cv2.resize(
+        image,
+        (round(width * scale), round(height * scale)),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
 # =========================================================
 # VIDEO LIVENESS ANALYSIS
 # =========================================================
@@ -223,6 +247,7 @@ def inspect_liveness(
         face_heights = []
 
         for frame in sampled_frames:
+            frame = resize_for_inference(frame)
 
             try:
 
@@ -312,6 +337,8 @@ def analyze_captures(
     nin_photo: np.ndarray,
     video_data: bytes,
 ) -> dict:
+    selfie = resize_for_inference(selfie)
+    nin_photo = resize_for_inference(nin_photo)
 
     # First perform video liveness checks.
 
@@ -535,12 +562,13 @@ async def verify(
 
     try:
 
-        result = await run_in_threadpool(
-            analyze_captures,
-            selfie_image,
-            nin_image,
-            video_data,
-        )
+        async with INFERENCE_SEMAPHORE:
+            result = await run_in_threadpool(
+                analyze_captures,
+                selfie_image,
+                nin_image,
+                video_data,
+            )
 
         elapsed = round(
             time.monotonic() - started_at,
