@@ -1,0 +1,66 @@
+<?php
+
+namespace App\Services;
+
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Support\Facades\Http;
+
+class BiometricVerificationService
+{
+    public function configured(): bool
+    {
+        return filled(config('services.biometric.url')) && filled(config('services.biometric.token'));
+    }
+
+    /**
+     * The configured provider must return liveness_passed (boolean) and similarity (0-100).
+     */
+    public function verify(
+        string $selfie,
+        string $selfieMime,
+        string $ninPhoto,
+        string $ninPhotoMime,
+        string $livenessVideo,
+        string $videoMime,
+        string $sessionId,
+    ): array {
+        try {
+            $response = Http::acceptJson()
+                ->withToken(config('services.biometric.token'))
+                ->timeout(60)
+                ->attach('selfie', $selfie, 'selfie.' . $this->extension($selfieMime), ['Content-Type' => $selfieMime])
+                ->attach('nin_photo', $ninPhoto, 'nin-photo.' . $this->extension($ninPhotoMime), ['Content-Type' => $ninPhotoMime])
+                ->attach('liveness_video', $livenessVideo, 'liveness.webm', ['Content-Type' => $videoMime])
+                ->post(config('services.biometric.url'), [
+                    'session_id' => $sessionId,
+                    'challenge' => 'head_turn',
+                ]);
+        } catch (ConnectionException $exception) {
+            throw new \RuntimeException('Biometric provider connection failed.', previous: $exception);
+        }
+
+        if (!$response->successful()) {
+            throw new RequestException($response);
+        }
+
+        $result = $response->json();
+        if (!is_array($result)
+            || !is_bool($result['liveness_passed'] ?? null)
+            || !is_numeric($result['similarity'] ?? null)
+            || (float) $result['similarity'] < 0
+            || (float) $result['similarity'] > 100) {
+            throw new \UnexpectedValueException('Biometric provider returned an invalid result.');
+        }
+
+        return [
+            'liveness_passed' => $result['liveness_passed'],
+            'similarity' => (float) $result['similarity'],
+        ];
+    }
+
+    private function extension(string $mime): string
+    {
+        return $mime === 'image/png' ? 'png' : 'jpg';
+    }
+}
