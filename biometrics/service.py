@@ -1,8 +1,9 @@
 
-import hmac
 import os
-import tempfile
+import hmac
 import logging
+import tempfile
+import time
 
 from pathlib import Path
 from typing import Annotated
@@ -19,18 +20,47 @@ from fastapi import (
     Form,
     Header,
     HTTPException,
+    Request,
     UploadFile,
 )
+
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from starlette.concurrency import run_in_threadpool
 
 
-# ---------------------------------------------------------
+# =========================================================
+# LOGGING
+# =========================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+
+logger = logging.getLogger("meid.biometrics")
+
+
+# =========================================================
+# APPLICATION
+# =========================================================
+
+app = FastAPI(
+    title="MEIDSystem Biometric Verification API",
+    description="Biometric identity verification service for MEIDSystem.",
+    version="1.0.0",
+)
+
+
+# =========================================================
 # CONFIGURATION
-# ---------------------------------------------------------
+# =========================================================
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_VIDEO_BYTES = 20 * 1024 * 1024
+
+MAX_IMAGE_DIMENSION = 4096
 
 MIN_VIDEO_SECONDS = 3
 MAX_VIDEO_SECONDS = 10
@@ -40,25 +70,54 @@ SAMPLE_FRAME_POSITIONS = (0.20, 0.50, 0.80)
 MODEL_NAME = "ArcFace"
 DISTANCE_METRIC = "cosine"
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s %(message)s",
-)
-
-logger = logging.getLogger("meid.biometrics")
-
-app = FastAPI(
-    title="MEIDSystem Biometric Verification API",
-    version="1.0.0",
-)
+SUPPORTED_CHALLENGE = "head_turn"
 
 
-# ---------------------------------------------------------
+# =========================================================
+# VALIDATION ERROR HANDLER
+# =========================================================
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    request: Request,
+    exc: RequestValidationError,
+):
+    errors = []
+
+    for error in exc.errors():
+        errors.append({
+            "location": [
+                str(item) for item in error.get("loc", [])
+            ],
+            "message": error.get("msg", "Invalid request."),
+            "type": error.get("type", "validation_error"),
+        })
+
+    logger.warning(
+        "Request validation failed. Path: %s | Errors: %s",
+        request.url.path,
+        errors,
+    )
+
+    return JSONResponse(
+        status_code=422,
+        content={
+            "message": "Request validation failed.",
+            "detail": errors,
+        },
+    )
+
+
+# =========================================================
 # AUTHENTICATION
-# ---------------------------------------------------------
+# =========================================================
 
 def authorize(x_api_key: str | None) -> None:
-    expected = os.environ.get("FACE_VERIFICATION_TOKEN", "")
+
+    expected = os.environ.get(
+        "FACE_VERIFICATION_TOKEN",
+        "",
+    )
 
     if not expected or not x_api_key:
         raise HTTPException(
@@ -66,16 +125,18 @@ def authorize(x_api_key: str | None) -> None:
             detail="Invalid biometric service token.",
         )
 
-    if not hmac.compare_digest(x_api_key.strip(), expected):
+    supplied = x_api_key.strip()
+
+    if not hmac.compare_digest(supplied, expected):
         raise HTTPException(
             status_code=401,
             detail="Invalid biometric service token.",
         )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # FILE VALIDATION
-# ---------------------------------------------------------
+# =========================================================
 
 async def read_upload(
     upload: UploadFile,
@@ -87,7 +148,7 @@ async def read_upload(
     if not content:
         raise HTTPException(
             status_code=422,
-            detail="An uploaded file is empty.",
+            detail=f"The uploaded file '{upload.filename or 'file'}' is empty.",
         )
 
     if len(content) > maximum:
@@ -101,36 +162,52 @@ async def read_upload(
 
 def decode_image(data: bytes) -> np.ndarray:
 
-    image_array = np.frombuffer(data, dtype=np.uint8)
-    image = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
+    image_array = np.frombuffer(
+        data,
+        dtype=np.uint8,
+    )
+
+    image = cv2.imdecode(
+        image_array,
+        cv2.IMREAD_COLOR,
+    )
 
     if image is None:
         raise HTTPException(
             status_code=422,
-            detail="Invalid image file.",
+            detail="Invalid or unsupported image file.",
         )
 
     height, width = image.shape[:2]
 
-    if max(height, width) > 4096:
+    if width <= 0 or height <= 0:
         raise HTTPException(
             status_code=422,
-            detail="Image dimensions are too large.",
+            detail="Invalid image dimensions.",
+        )
+
+    if max(width, height) > MAX_IMAGE_DIMENSION:
+        raise HTTPException(
+            status_code=422,
+            detail="Image dimensions exceed the allowed limit.",
         )
 
     return image
 
 
-# ---------------------------------------------------------
-# LIVENESS ANALYSIS
-# ---------------------------------------------------------
+# =========================================================
+# VIDEO LIVENESS ANALYSIS
+# =========================================================
 
-def inspect_liveness(video_data: bytes) -> dict:
+def inspect_liveness(
+    video_data: bytes,
+) -> dict:
 
     temporary_path = None
     capture = None
 
     try:
+
         with tempfile.NamedTemporaryFile(
             suffix=".webm",
             delete=False,
@@ -144,7 +221,7 @@ def inspect_liveness(video_data: bytes) -> dict:
         if not capture.isOpened():
             raise HTTPException(
                 status_code=422,
-                detail="Unable to process the liveness video.",
+                detail="Unable to process the liveness video. Unsupported or corrupted video.",
             )
 
         frame_count = int(
@@ -155,18 +232,31 @@ def inspect_liveness(video_data: bytes) -> dict:
             capture.get(cv2.CAP_PROP_FPS)
         )
 
-        if fps <= 0 or frame_count <= 0:
+        if (
+            frame_count <= 0
+            or not np.isfinite(fps)
+            or fps <= 0
+        ):
             raise HTTPException(
                 status_code=422,
-                detail="Invalid liveness video.",
+                detail="Invalid liveness video metadata.",
             )
 
         duration = frame_count / fps
 
+        logger.info(
+            "Liveness video metadata: frames=%s duration=%.2f",
+            frame_count,
+            duration,
+        )
+
         if not MIN_VIDEO_SECONDS <= duration <= MAX_VIDEO_SECONDS:
             raise HTTPException(
                 status_code=422,
-                detail="Liveness video must be between 3 and 10 seconds.",
+                detail=(
+                    f"Liveness video must be between "
+                    f"{MIN_VIDEO_SECONDS} and {MAX_VIDEO_SECONDS} seconds."
+                ),
             )
 
         sampled_frames = []
@@ -188,7 +278,7 @@ def inspect_liveness(video_data: bytes) -> dict:
             if not success or frame is None:
                 raise HTTPException(
                     status_code=422,
-                    detail="Unable to read liveness video frames.",
+                    detail="Unable to read the required video frames.",
                 )
 
             sampled_frames.append(frame)
@@ -196,9 +286,10 @@ def inspect_liveness(video_data: bytes) -> dict:
         face_widths = []
         face_heights = []
 
-        for frame in sampled_frames:
+        for index, frame in enumerate(sampled_frames):
 
             try:
+
                 analysis = DeepFace.extract_faces(
                     img_path=frame,
                     detector_backend="opencv",
@@ -207,6 +298,7 @@ def inspect_liveness(video_data: bytes) -> dict:
                 )
 
             except SpoofDetected:
+
                 return {
                     "passed": False,
                     "reason": "Spoof detection failed.",
@@ -215,7 +307,7 @@ def inspect_liveness(video_data: bytes) -> dict:
             if len(analysis) != 1:
                 return {
                     "passed": False,
-                    "reason": "Exactly one face must be visible.",
+                    "reason": "Exactly one face must be visible in the video.",
                 }
 
             face = analysis[0]
@@ -234,7 +326,7 @@ def inspect_liveness(video_data: bytes) -> dict:
             if width <= 0 or height <= 0:
                 return {
                     "passed": False,
-                    "reason": "Unable to detect face movement.",
+                    "reason": "Unable to determine facial movement.",
                 }
 
             face_widths.append(width)
@@ -261,7 +353,7 @@ def inspect_liveness(video_data: bytes) -> dict:
 
         return {
             "passed": True,
-            "reason": "Liveness checks passed.",
+            "reason": "Basic liveness checks passed.",
         }
 
     finally:
@@ -273,9 +365,9 @@ def inspect_liveness(video_data: bytes) -> dict:
             os.remove(temporary_path)
 
 
-# ---------------------------------------------------------
+# =========================================================
 # FACE MATCHING
-# ---------------------------------------------------------
+# =========================================================
 
 def analyze_captures(
     selfie: np.ndarray,
@@ -283,17 +375,22 @@ def analyze_captures(
     video_data: bytes,
 ) -> dict:
 
+    # First perform video liveness checks.
+
     liveness = inspect_liveness(video_data)
 
     if not liveness["passed"]:
+
         return {
             "liveness_passed": False,
             "face_match_passed": False,
-            "similarity": 0,
+            "similarity": 0.0,
             "message": liveness["reason"],
         }
 
     try:
+
+        # Detect selfie face and perform anti-spoofing.
 
         selfie_faces = DeepFace.extract_faces(
             img_path=selfie,
@@ -301,6 +398,8 @@ def analyze_captures(
             enforce_detection=True,
             anti_spoofing=True,
         )
+
+        # Detect the face in the NIN portrait.
 
         nin_faces = DeepFace.extract_faces(
             img_path=nin_photo,
@@ -310,20 +409,24 @@ def analyze_captures(
         )
 
         if len(selfie_faces) != 1 or len(nin_faces) != 1:
+
             return {
                 "liveness_passed": True,
                 "face_match_passed": False,
-                "similarity": 0,
+                "similarity": 0.0,
                 "message": "Exactly one face must be present in each image.",
             }
 
         if selfie_faces[0].get("is_real") is False:
+
             return {
                 "liveness_passed": False,
                 "face_match_passed": False,
-                "similarity": 0,
+                "similarity": 0.0,
                 "message": "Selfie anti-spoofing check failed.",
             }
+
+        # Compare the selfie with the NIN portrait.
 
         result = DeepFace.verify(
             img1_path=selfie,
@@ -337,20 +440,30 @@ def analyze_captures(
         distance = float(result["distance"])
         threshold = float(result["threshold"])
 
-        if not np.isfinite(distance) or not np.isfinite(threshold):
-            raise ValueError("Invalid face verification result.")
+        if (
+            not np.isfinite(distance)
+            or not np.isfinite(threshold)
+            or threshold <= 0
+            or distance < 0
+        ):
+            raise ValueError(
+                "Invalid face verification distance or threshold."
+            )
 
-        if threshold <= 0:
-            raise ValueError("Invalid face verification threshold.")
+        # Normalized distance-derived score.
+        # This is NOT a calibrated probability.
 
-        # This is a normalized distance-derived score,
-        # not a calibrated probability or percentage.
         similarity = max(
             0.0,
-            min(100.0, (1.0 - distance / threshold) * 100.0),
+            min(
+                100.0,
+                (1.0 - distance / threshold) * 100.0,
+            ),
         )
 
-        face_match_passed = bool(result["verified"])
+        face_match_passed = bool(
+            result["verified"]
+        )
 
         return {
             "liveness_passed": True,
@@ -364,10 +477,11 @@ def analyze_captures(
         }
 
     except SpoofDetected:
+
         return {
             "liveness_passed": False,
             "face_match_passed": False,
-            "similarity": 0,
+            "similarity": 0.0,
             "message": "Spoof detection failed.",
         }
 
@@ -377,7 +491,7 @@ def analyze_captures(
     except Exception as exception:
 
         logger.exception(
-            "Biometric analysis failed: %s",
+            "Face analysis failed. Error type: %s",
             type(exception).__name__,
         )
 
@@ -387,22 +501,23 @@ def analyze_captures(
         ) from exception
 
 
-# ---------------------------------------------------------
+# =========================================================
 # HEALTH CHECK
-# ---------------------------------------------------------
+# =========================================================
 
 @app.get("/health")
-def health() -> dict:
+async def health() -> dict:
 
     return {
         "status": "ok",
         "service": "MEIDSystem Biometrics",
+        "version": "1.0.0",
     }
 
 
-# ---------------------------------------------------------
-# BIOMETRIC VERIFICATION ENDPOINT
-# ---------------------------------------------------------
+# =========================================================
+# BIOMETRIC VERIFICATION
+# =========================================================
 
 @app.post("/verify")
 async def verify(
@@ -441,16 +556,20 @@ async def verify(
 
     authorize(x_api_key)
 
-    if challenge != "head_turn":
+    if challenge != SUPPORTED_CHALLENGE:
         raise HTTPException(
             status_code=422,
             detail="Unsupported liveness challenge.",
         )
 
+    started_at = time.monotonic()
+
     logger.info(
         "Biometric verification started. Session: %s",
         session_id,
     )
+
+    # Read the uploaded files.
 
     selfie_data = await read_upload(
         selfie,
@@ -467,8 +586,14 @@ async def verify(
         MAX_VIDEO_BYTES,
     )
 
+    # Decode uploaded images.
+
     selfie_image = decode_image(selfie_data)
     nin_image = decode_image(nin_data)
+
+    # Release the original byte buffers as soon as practical.
+    del selfie_data
+    del nin_data
 
     try:
 
@@ -479,12 +604,19 @@ async def verify(
             video_data,
         )
 
+        elapsed = round(
+            time.monotonic() - started_at,
+            2,
+        )
+
         logger.info(
-            "Biometric verification completed. Session: %s | "
-            "Liveness: %s | Face match: %s",
+            "Biometric verification completed. "
+            "Session: %s | Liveness: %s | "
+            "Face match: %s | Duration: %ss",
             session_id,
             result["liveness_passed"],
             result["face_match_passed"],
+            elapsed,
         )
 
         return {
@@ -493,6 +625,7 @@ async def verify(
             "face_match_passed": result["face_match_passed"],
             "similarity": result["similarity"],
             "message": result["message"],
+            "processing_time_seconds": elapsed,
         }
 
     except HTTPException:
@@ -509,3 +642,6 @@ async def verify(
             status_code=500,
             detail="Biometric verification failed.",
         ) from exception
+
+    finally:
+        del video_data
