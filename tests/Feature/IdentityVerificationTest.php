@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\KycProfile;
 use App\Services\NinSlipVerificationService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
@@ -37,6 +38,10 @@ class IdentityVerificationTest extends TestCase
 
     public function test_face_match_fails_closed_when_biometric_provider_is_not_configured(): void
     {
+        config([
+            'services.biometric.url' => null,
+            'services.biometric.token' => null,
+        ]);
         $profile = $this->profileWithPortrait();
         $this->withSession(['kyc_profile_id' => $profile->id])
             ->post('/kyc/selfie', $this->liveCapture())
@@ -77,10 +82,11 @@ class IdentityVerificationTest extends TestCase
     public function test_successful_face_and_liveness_analysis_advances_to_document_upload(): void
     {
         config([
-            'services.biometric.url' => 'https://biometric.example/verify',
+            'services.biometric.url' => 'https://biometric.example/biometrics/verify',
             'services.biometric.token' => 'test-token',
             'services.biometric.match_threshold' => 85,
         ]);
+        Http::preventStrayRequests();
         Http::fake(['biometric.example/*' => Http::response([
             'liveness_passed' => true,
             'face_match_passed' => true,
@@ -98,6 +104,15 @@ class IdentityVerificationTest extends TestCase
         $this->assertTrue($profile->fresh()->liveness_passed);
         $this->assertSame('document', $profile->fresh()->status);
         Storage::disk('local')->assertExists('kyc/selfies/'.$profile->verification_session.'.jpg');
+        Http::assertSent(fn (Request $request) => $request->url() === 'https://biometric.example/biometrics/verify'
+            && $request->hasHeader('X-API-Key', 'test-token')
+            && $request->hasFile('selfie', filename: 'selfie.jpg')
+            && $request->hasFile('nin_photo', filename: 'nin-photo.png')
+            && $request->hasFile('liveness_video', filename: 'liveness.webm')
+            && collect($request->data())->contains(fn (array $part) => ($part['name'] ?? null) === 'session_id'
+                && ($part['contents'] ?? null) === $profile->verification_session)
+            && collect($request->data())->contains(fn (array $part) => ($part['name'] ?? null) === 'challenge'
+                && ($part['contents'] ?? null) === 'head_turn'));
     }
 
     public function test_explicit_biometric_mismatch_cannot_pass_even_with_a_high_score(): void
