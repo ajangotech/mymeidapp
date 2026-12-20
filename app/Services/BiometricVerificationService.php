@@ -14,7 +14,7 @@ class BiometricVerificationService
     }
 
     /**
-     * The configured provider must return liveness_passed (boolean) and similarity (0-100).
+     * The provider returns liveness_passed, similarity (0-100), and optionally face_match_passed.
      */
     public function verify(
         string $selfie,
@@ -27,11 +27,12 @@ class BiometricVerificationService
     ): array {
         try {
             $response = Http::acceptJson()
+                ->connectTimeout(5)
                 ->withToken(config('services.biometric.token'))
-                ->timeout(60)
-                ->attach('selfie', $selfie, 'selfie.' . $this->extension($selfieMime), ['Content-Type' => $selfieMime])
-                ->attach('nin_photo', $ninPhoto, 'nin-photo.' . $this->extension($ninPhotoMime), ['Content-Type' => $ninPhotoMime])
-                ->attach('liveness_video', $livenessVideo, 'liveness.webm', ['Content-Type' => $videoMime])
+                ->timeout(120)
+                ->attach('selfie', $selfie, 'selfie.'.$this->extension($selfieMime), ['Content-Type' => $selfieMime])
+                ->attach('nin_photo', $ninPhoto, 'nin-photo.'.$this->extension($ninPhotoMime), ['Content-Type' => $ninPhotoMime])
+                ->attach('liveness_video', $livenessVideo, 'liveness.'.$this->videoExtension($videoMime), ['Content-Type' => $videoMime])
                 ->post(config('services.biometric.url'), [
                     'session_id' => $sessionId,
                     'challenge' => 'head_turn',
@@ -40,14 +41,15 @@ class BiometricVerificationService
             throw new \RuntimeException('Biometric provider connection failed.', previous: $exception);
         }
 
-        if (!$response->successful()) {
+        if (! $response->successful()) {
             throw new RequestException($response);
         }
 
         $result = $response->json();
-        if (!is_array($result)
-            || !is_bool($result['liveness_passed'] ?? null)
-            || !is_numeric($result['similarity'] ?? null)
+        if (! is_array($result)
+            || ! is_bool($result['liveness_passed'] ?? null)
+            || ! is_numeric($result['similarity'] ?? null)
+            || (array_key_exists('face_match_passed', $result) && ! is_bool($result['face_match_passed']))
             || (float) $result['similarity'] < 0
             || (float) $result['similarity'] > 100) {
             throw new \UnexpectedValueException('Biometric provider returned an invalid result.');
@@ -56,11 +58,17 @@ class BiometricVerificationService
         return [
             'liveness_passed' => $result['liveness_passed'],
             'similarity' => (float) $result['similarity'],
+            'face_match_passed' => $result['face_match_passed'] ?? null,
         ];
     }
 
     private function extension(string $mime): string
     {
         return $mime === 'image/png' ? 'png' : 'jpg';
+    }
+
+    private function videoExtension(string $mime): string
+    {
+        return $mime === 'video/mp4' ? 'mp4' : 'webm';
     }
 }

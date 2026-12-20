@@ -35,7 +35,7 @@
         <div class="col-xl-7"><section class="admin-card h-100" id="login-sessions">
             <div class="admin-section-heading"><div><span class="auth-kicker">Account access</span><h2>Active login sessions</h2></div><span class="small text-muted">Users and admins</span></div>
             <div class="table-responsive"><table class="table admin-table align-middle">
-                <thead><tr><th>Type / account</th><th>Session</th><th>IP address</th><th>Last activity</th><th>State</th></tr></thead>
+                <thead><tr><th>Type / account</th><th>Session</th><th>IP address</th><th>Last activity</th><th>State</th><th>Actions</th></tr></thead>
                 <tbody>
                 @forelse($sessions as $session)
                     @php($sessionLive = $session->last_activity && $session->last_activity >= now()->subMinutes((int) config('session.lifetime', 120))->timestamp)
@@ -45,8 +45,21 @@
                         <td><code>{{ $session->ip_address ?: '—' }}</code><small class="d-block text-muted">{{ $session->user_agent ? \Illuminate\Support\Str::limit($session->user_agent, 42) : 'Browser unavailable' }}</small></td>
                         <td>{{ $session->last_activity ? date('M j, H:i:s', $session->last_activity) : 'No activity record' }}</td>
                         <td><span class="admin-session-state {{ $sessionLive ? '' : 'offline' }}">{{ $sessionLive ? 'Online' : 'Expired / stale' }}</span></td>
+                        <td>
+                            @if($session->is_current)
+                                <span class="small text-muted">Current session</span>
+                            @elseif($session->type === 'user')
+                                <form method="post" action="{{ route('admin.sessions.user.revoke', $session->record_id) }}" onsubmit="return confirm('End this account login session?')">
+                                    @csrf<button class="btn btn-sm btn-outline-danger">End session</button>
+                                </form>
+                            @else
+                                <form method="post" action="{{ route('admin.sessions.admin.revoke', $session->record_id) }}" onsubmit="return confirm('End this administrator login session?')">
+                                    @csrf<button class="btn btn-sm btn-outline-danger">End session</button>
+                                </form>
+                            @endif
+                        </td>
                     </tr>
-                @empty<tr><td colspan="5" class="text-center text-muted py-4">No active account sessions.</td></tr>@endforelse
+                @empty<tr><td colspan="6" class="text-center text-muted py-4">No active account sessions.</td></tr>@endforelse
                 </tbody>
             </table></div>
         </section></div>
@@ -123,7 +136,11 @@
                             @endforeach
                         </select>
                         <button class="btn btn-sm btn-dark">Save</button>
-                    </form></td>
+                    </form>
+                        <form method="post" action="{{ route('admin.kyc.reset', $profile) }}" class="mt-2" onsubmit="return confirm('Reset this KYC session, erase uploaded biometric/document files, and suspend its wallet?')">
+                            @csrf<button class="btn btn-sm btn-outline-danger">Reset KYC session</button>
+                        </form>
+                    </td>
                 </tr>
             @empty<tr><td colspan="7" class="text-center text-muted py-4">No KYC profiles.</td></tr>@endforelse
             </tbody>

@@ -1,9 +1,9 @@
 <?php
 
-use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\AdminController;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\KycController;
+use Illuminate\Support\Facades\Route;
 
 Route::get('/', function () {
     return view('home');
@@ -35,6 +35,9 @@ Route::middleware('admin')->prefix('admin')->name('admin.')->group(function () {
     Route::post('/logout', [AdminController::class, 'logout'])->name('logout');
     Route::post('/ip-rules', [AdminController::class, 'addIpRule'])->name('ip.store');
     Route::delete('/ip-rules/{ipRule}', [AdminController::class, 'deleteIpRule'])->name('ip.delete');
+    Route::post('/sessions/users/{profile}/revoke', [AdminController::class, 'revokeUserSession'])->name('sessions.user.revoke');
+    Route::post('/sessions/admins/{admin}/revoke', [AdminController::class, 'revokeAdminSession'])->name('sessions.admin.revoke');
+    Route::post('/kyc/{profile}/reset', [AdminController::class, 'resetVerificationSession'])->name('kyc.reset');
     Route::post('/kyc/{profile}/status', [AdminController::class, 'updateKyc'])->name('kyc.update');
     Route::post('/kyc/{profile}/document-verdict', [AdminController::class, 'updateDocumentReview'])->name('kyc.document-verdict');
     Route::get('/kyc/{profile}/document', [AdminController::class, 'showDocument'])->name('kyc.document');

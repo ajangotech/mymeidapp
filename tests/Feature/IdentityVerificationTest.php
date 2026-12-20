@@ -74,6 +74,55 @@ class IdentityVerificationTest extends TestCase
         ]);
     }
 
+    public function test_successful_face_and_liveness_analysis_advances_to_document_upload(): void
+    {
+        config([
+            'services.biometric.url' => 'https://biometric.example/verify',
+            'services.biometric.token' => 'test-token',
+            'services.biometric.match_threshold' => 85,
+        ]);
+        Http::fake(['biometric.example/*' => Http::response([
+            'liveness_passed' => true,
+            'face_match_passed' => true,
+            'similarity' => 92.4,
+        ], 200)]);
+        $profile = $this->profileWithPortrait();
+
+        $this->withSession(['kyc_profile_id' => $profile->id])
+            ->post('/kyc/selfie', $this->liveCapture())
+            ->assertOk()
+            ->assertJsonPath('step', 'document')
+            ->assertJsonPath('similarity', 92.4);
+
+        $this->assertTrue($profile->fresh()->face_match_passed);
+        $this->assertTrue($profile->fresh()->liveness_passed);
+        $this->assertSame('document', $profile->fresh()->status);
+        Storage::disk('local')->assertExists('kyc/selfies/'.$profile->verification_session.'.jpg');
+    }
+
+    public function test_explicit_biometric_mismatch_cannot_pass_even_with_a_high_score(): void
+    {
+        config([
+            'services.biometric.url' => 'https://biometric.example/verify',
+            'services.biometric.token' => 'test-token',
+            'services.biometric.match_threshold' => 85,
+        ]);
+        Http::fake(['biometric.example/*' => Http::response([
+            'liveness_passed' => true,
+            'face_match_passed' => false,
+            'similarity' => 99,
+        ], 200)]);
+        $profile = $this->profileWithPortrait();
+
+        $this->withSession(['kyc_profile_id' => $profile->id])
+            ->post('/kyc/selfie', $this->liveCapture())
+            ->assertUnprocessable()
+            ->assertJsonPath('similarity', 99);
+
+        $this->assertFalse($profile->fresh()->face_match_passed);
+        $this->assertNull($profile->fresh()->selfie_path);
+    }
+
     public function test_pdf_text_must_match_nin_identity_and_waits_for_authenticity_review_without_provider(): void
     {
         config(['services.document_analysis.url' => null, 'services.document_analysis.token' => null]);
@@ -131,13 +180,13 @@ class IdentityVerificationTest extends TestCase
             '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
             '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
             '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
-            '<< /Length ' . strlen($stream) . " >>\nstream\n{$stream}\nendstream",
+            '<< /Length '.strlen($stream)." >>\nstream\n{$stream}\nendstream",
         ];
         $pdf = "%PDF-1.4\n";
         $offsets = [0];
         foreach ($objects as $index => $object) {
             $offsets[] = strlen($pdf);
-            $pdf .= ($index + 1) . " 0 obj\n{$object}\nendobj\n";
+            $pdf .= ($index + 1)." 0 obj\n{$object}\nendobj\n";
         }
         $xref = strlen($pdf);
         $pdf .= "xref\n0 6\n0000000000 65535 f \n";

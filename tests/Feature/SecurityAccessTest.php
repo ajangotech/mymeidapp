@@ -2,20 +2,26 @@
 
 namespace Tests\Feature;
 
-use App\Models\IpRule;
+use App\Http\Middleware\EnsureAdmin;
 use App\Models\AdminUser;
+use App\Models\IpRule;
 use App\Models\KycProfile;
-use App\Models\SecurityEvent;
+use App\Models\Wallet;
 use App\Services\Totp;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class SecurityAccessTest extends TestCase
 {
     use RefreshDatabase;
+
+    private const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lFcAAAAASUVORK5CYII=';
 
     public function test_totp_matches_the_rfc_6238_sha1_vector(): void
     {
@@ -27,7 +33,7 @@ class SecurityAccessTest extends TestCase
     public function test_account_login_requires_sms_then_authenticator_enrollment(): void
     {
         $profile = KycProfile::create([
-            'verification_session' => (string) \Illuminate\Support\Str::uuid(),
+            'verification_session' => (string) Str::uuid(),
             'name' => 'Verified User',
             'email' => 'verified@example.test',
             'password' => Hash::make('safe-password'),
@@ -80,14 +86,14 @@ class SecurityAccessTest extends TestCase
     {
         $sessionId = 'account-session-id';
         KycProfile::create([
-            'verification_session' => (string) \Illuminate\Support\Str::uuid(),
+            'verification_session' => (string) Str::uuid(),
             'name' => 'Applicant Session',
             'email' => 'sessions@example.test',
             'status' => 'active',
             'ip_address' => '203.0.113.12',
             'active_session_id' => $sessionId,
         ]);
-        \Illuminate\Support\Facades\DB::table('sessions')->insert([
+        DB::table('sessions')->insert([
             'id' => $sessionId,
             'user_id' => null,
             'ip_address' => '203.0.113.12',
@@ -96,7 +102,7 @@ class SecurityAccessTest extends TestCase
             'last_activity' => now()->timestamp,
         ]);
 
-        $this->withoutMiddleware(\App\Http\Middleware\EnsureAdmin::class)
+        $this->withoutMiddleware(EnsureAdmin::class)
             ->get('/admin')
             ->assertOk()
             ->assertSee('Active login sessions')
@@ -106,10 +112,138 @@ class SecurityAccessTest extends TestCase
             ->assertSee('203.0.113.12');
     }
 
+    public function test_admin_can_revoke_an_account_login_session(): void
+    {
+        $sessionId = 'account-session-to-revoke';
+        $profile = KycProfile::create([
+            'verification_session' => (string) Str::uuid(),
+            'name' => 'Applicant Session',
+            'email' => 'sessions@example.test',
+            'status' => 'active',
+            'active_session_id' => $sessionId,
+        ]);
+        DB::table('sessions')->insert([
+            'id' => $sessionId,
+            'user_id' => null,
+            'ip_address' => '203.0.113.12',
+            'user_agent' => 'Test Browser',
+            'payload' => '',
+            'last_activity' => now()->timestamp,
+        ]);
+
+        $this->withoutMiddleware(EnsureAdmin::class)
+            ->withSession(['admin_user_id' => 1])
+            ->post('/admin/sessions/users/'.$profile->id.'/revoke')
+            ->assertRedirect();
+
+        $this->assertNull($profile->fresh()->active_session_id);
+        $this->assertDatabaseMissing('sessions', ['id' => $sessionId]);
+        $this->assertDatabaseHas('security_events', [
+            'event_type' => 'admin_user_session_revoked',
+            'kyc_profile_id' => $profile->id,
+        ]);
+    }
+
+    public function test_admin_can_revoke_another_administrators_login_session(): void
+    {
+        $sessionId = 'admin-session-to-revoke';
+        $admin = AdminUser::create([
+            'name' => 'Other administrator',
+            'email' => 'other-admin@example.test',
+            'password' => Hash::make('safe-admin-password'),
+            'is_active' => true,
+            'active_session_id' => $sessionId,
+        ]);
+        DB::table('sessions')->insert([
+            'id' => $sessionId,
+            'user_id' => null,
+            'ip_address' => '203.0.113.12',
+            'user_agent' => 'Test Browser',
+            'payload' => '',
+            'last_activity' => now()->timestamp,
+        ]);
+
+        $this->withoutMiddleware(EnsureAdmin::class)
+            ->withSession(['admin_user_id' => 1])
+            ->post('/admin/sessions/admins/'.$admin->id.'/revoke')
+            ->assertRedirect();
+
+        $this->assertNull($admin->fresh()->active_session_id);
+        $this->assertDatabaseMissing('sessions', ['id' => $sessionId]);
+        $this->assertDatabaseHas('security_events', [
+            'event_type' => 'admin_admin_session_revoked',
+        ]);
+    }
+
+    public function test_admin_can_reset_kyc_session_and_remove_biometric_uploads(): void
+    {
+        Storage::fake('local');
+        $selfiePath = 'kyc/selfies/session.jpg';
+        $documentPath = 'kyc/documents/session.pdf';
+        Storage::disk('local')->put($selfiePath, 'selfie');
+        Storage::disk('local')->put($documentPath, 'document');
+        $sessionId = 'account-session-to-reset';
+        $profile = KycProfile::create([
+            'verification_session' => (string) Str::uuid(),
+            'name' => 'Applicant',
+            'email' => 'applicant@example.test',
+            'nin_hash' => hash('sha256', 'nin'),
+            'nin' => '12345678901',
+            'nin_photo' => self::PNG,
+            'selfie_path' => $selfiePath,
+            'document_path' => $documentPath,
+            'status' => 'active',
+            'active_session_id' => $sessionId,
+            'face_match_passed' => true,
+            'liveness_passed' => true,
+        ]);
+        Wallet::create([
+            'kyc_profile_id' => $profile->id,
+            'wallet_id' => (string) Str::uuid(),
+            'currency' => 'USDT',
+            'balance' => 10,
+            'status' => 'active',
+        ]);
+        DB::table('sessions')->insert([
+            'id' => $sessionId,
+            'user_id' => null,
+            'ip_address' => '203.0.113.12',
+            'user_agent' => 'Test Browser',
+            'payload' => '',
+            'last_activity' => now()->timestamp,
+        ]);
+        $oldVerificationSession = $profile->verification_session;
+
+        $this->withoutMiddleware(EnsureAdmin::class)
+            ->withSession(['admin_user_id' => 1])
+            ->post('/admin/kyc/'.$profile->id.'/reset')
+            ->assertRedirect();
+
+        $profile->refresh();
+        $this->assertNotSame($oldVerificationSession, $profile->verification_session);
+        $this->assertSame('started', $profile->status);
+        $this->assertNull($profile->email);
+        $this->assertNull($profile->nin_hash);
+        $this->assertNull($profile->nin);
+        $this->assertNull($profile->nin_photo);
+        $this->assertFalse($profile->face_match_passed);
+        $this->assertFalse($profile->liveness_passed);
+        $this->assertNull($profile->active_session_id);
+        Storage::disk('local')->assertMissing($selfiePath);
+        Storage::disk('local')->assertMissing($documentPath);
+        $this->assertDatabaseMissing('sessions', ['id' => $sessionId]);
+        $this->assertSame('suspended', $profile->wallet->status);
+        $this->assertSame(10.0, (float) $profile->wallet->balance);
+        $this->assertDatabaseHas('security_events', [
+            'event_type' => 'admin_kyc_session_reset',
+            'kyc_profile_id' => $profile->id,
+        ]);
+    }
+
     public function test_account_session_is_rejected_if_its_session_id_is_not_current(): void
     {
         $profile = KycProfile::create([
-            'verification_session' => (string) \Illuminate\Support\Str::uuid(),
+            'verification_session' => (string) Str::uuid(),
             'name' => 'Verified User',
             'email' => 'verified@example.test',
             'password' => Hash::make('safe-password'),
@@ -127,7 +261,7 @@ class SecurityAccessTest extends TestCase
         $nin = '12345678901';
         $ninHash = hash_hmac('sha256', $nin, config('security.nin_hash_key'));
         KycProfile::create([
-            'verification_session' => (string) \Illuminate\Support\Str::uuid(),
+            'verification_session' => (string) Str::uuid(),
             'name' => 'Existing',
             'email' => 'existing@example.test',
             'nin_hash' => $ninHash,
@@ -135,7 +269,7 @@ class SecurityAccessTest extends TestCase
             'ip_address' => '127.0.0.1',
         ]);
         $applicant = KycProfile::create([
-            'verification_session' => (string) \Illuminate\Support\Str::uuid(),
+            'verification_session' => (string) Str::uuid(),
             'name' => 'Applicant',
             'ip_address' => '127.0.0.1',
         ]);

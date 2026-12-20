@@ -40,7 +40,7 @@ return [
     ],
 
     'biometric' => [
-        'url' => env('FACE_VERIFICATION_URL'),
+        'url' => env('FACE_VERIFICATION_URL', 'http://127.0.0.1:8001/verify'),
         'token' => env('FACE_VERIFICATION_TOKEN'),
         'match_threshold' => (float) env('FACE_MATCH_THRESHOLD', 85),
     ],

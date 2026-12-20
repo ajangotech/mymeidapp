@@ -17,14 +17,26 @@ Laravel KYC and wallet prototype with an operations console, event auditing, IP 
    ```
 
 3. Configure `ASPGET_API_TOKEN` to enable NIN lookups. The demo SMS code defaults to `123456`; it is shown only while `APP_DEBUG=true`.
-4. Configure `FACE_VERIFICATION_URL` and `FACE_VERIFICATION_TOKEN` for a biometric service that accepts multipart `selfie`, `nin_photo`, and `liveness_video` fields plus `session_id`/`challenge`, and returns JSON `{ "liveness_passed": true, "similarity": 92.4 }`. The face step fails closed without this provider or if the score is below `FACE_MATCH_THRESHOLD`.
+4. Start the bundled open-source biometric verifier with Python 3.10+. From `biometrics/` in Windows PowerShell, run:
+
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   $token = .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+   $env:FACE_VERIFICATION_TOKEN = $token
+   .\.venv\Scripts\python.exe -m uvicorn service:app --host 127.0.0.1 --port 8001
+   ```
+
+   Put the generated token in Laravel's `.env`, keep `FACE_VERIFICATION_URL=http://127.0.0.1:8001/verify`, and set `FACE_MATCH_THRESHOLD` to your chosen minimum. The service uses DeepFace/ArcFace for portrait comparison and DeepFace anti-spoofing on sampled video frames; the guided head-turn challenge must also show detectable face-shape variation. It accepts multipart `selfie`, `nin_photo`, and `liveness_video` plus `session_id`/`challenge`, and returns liveness, face-match, and similarity results. It fails closed if unavailable. Run it behind a private network boundary in production and protect the service token.
 5. Configure `DOCUMENT_VERIFICATION_URL` and `DOCUMENT_VERIFICATION_TOKEN` for a document authenticity service that accepts the PDF and expected identity and returns `{ "ai_generated": false, "confidence": 98, "extracted_name": "...", "extracted_nin": "..." }`. The app locally extracts PDF text and checks the full NIN and legal name. Without an authenticity provider, matched slips wait for manual review; mismatches and AI-flagged files cannot activate a wallet. File size and PDF metadata are logged as risk signals only, not treated as proof of AI generation.
 6. Configure `IPINFO_TOKEN` to enable VPN, proxy, and Tor checks at the first page request. Without a provider token, automated VPN detection is unavailable; manual IP block/allow rules remain active. `IP_RISK_FAIL_CLOSED=true` blocks public requests if the provider is unconfigured or unavailable. Set and preserve `NIN_HASH_KEY` in production so duplicate-NIN fingerprints survive app-key rotation.
 7. Open `/admin/login` to access the admin console. The configured admin must enroll an authenticator app on first sign-in. The dashboard lists both KYC verification sessions and active account sessions; NIN slips are served to admins through an authenticated private route.
 
 The admin console includes KYC/risk status, security attempts, event history, wallet overview, and IP rules. User and admin authenticator QR codes are generated locally in the browser; provisioning secrets are not sent to a QR service. User sign-in requires the demo SMS factor and authenticator TOTP. Only one active session is allowed per account.
 
-This is a development prototype. Replace the fixed SMS code with a real SMS delivery provider and configure reputable identity, biometric, and document-authenticity providers before relying on verification results. The browser records a live camera clip but does not itself prove liveness or perform face matching.
+Administrators can end individual user/admin login sessions and reset a KYC session. Resetting rotates the verification-session ID, removes uploaded selfie/document files and NIN identity data, clears verification results, revokes the account login, and suspends the linked wallet without deleting its balance or audit events.
+
+This is a development prototype. Replace the fixed SMS code with a real SMS delivery provider and validate the biometric pipeline against representative devices and spoof attacks before relying on results for high-assurance identity decisions. DeepFace models are downloaded on first use; warm the service before enabling applicant traffic.
 
 <p align="center">
 <a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>

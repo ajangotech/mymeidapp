@@ -2,11 +2,6 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Str;
 use App\Models\KycProfile;
 use App\Models\Wallet;
 use App\Services\BiometricVerificationService;
@@ -14,6 +9,11 @@ use App\Services\NinSlipVerificationService;
 use App\Services\SecurityLogger;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\RequestException;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 class KycController extends Controller
 {
@@ -23,6 +23,7 @@ class KycController extends Controller
         if ($request->session()->has('kyc_profile_id')) {
             $profile = KycProfile::find($request->session()->get('kyc_profile_id'));
         }
+
         return view('kyc', compact('profile'));
     }
 
@@ -71,6 +72,7 @@ class KycController extends Controller
             app(SecurityLogger::class)->record($request, 'duplicate_nin_attempt', [
                 'existing_profile_id' => $existing->id,
             ], $profile, 95);
+
             return response()->json([
                 'ok' => false,
                 'message' => 'This NIN is already associated with another account. The attempt has been recorded for security review.',
@@ -78,8 +80,9 @@ class KycController extends Controller
         }
 
         $token = config('services.aspget.token');
-        if (!$token) {
+        if (! $token) {
             app(SecurityLogger::class)->record($request, 'nin_provider_not_configured', [], $profile, 20);
+
             return response()->json([
                 'ok' => false,
                 'message' => 'NIN provider is not configured. Set ASPGET_API_TOKEN before continuing.',
@@ -97,14 +100,16 @@ class KycController extends Controller
         } catch (ConnectionException $exception) {
             report($exception);
             app(SecurityLogger::class)->record($request, 'nin_provider_unavailable', [], $profile, 35);
+
             return response()->json([
                 'ok' => false,
                 'message' => 'The identity provider could not be reached.',
             ], 502);
         }
 
-        if (!$response->successful() || !($response->json('status') === true)) {
+        if (! $response->successful() || ! ($response->json('status') === true)) {
             app(SecurityLogger::class)->record($request, 'nin_verification_failed', [], $profile, 40);
+
             return response()->json([
                 'ok' => false,
                 'message' => $response->json('message') ?: 'NIN verification failed.',
@@ -113,8 +118,9 @@ class KycController extends Controller
 
         $identity = $response->json('data', []);
         $photo = $this->decodeNinPhoto((string) ($identity['photo'] ?? ''));
-        if (!$photo) {
+        if (! $photo) {
             app(SecurityLogger::class)->record($request, 'nin_photo_missing_or_invalid', [], $profile, 70);
+
             return response()->json([
                 'ok' => false,
                 'message' => 'The identity provider did not return a usable NIN photo. Verification cannot continue.',
@@ -219,8 +225,9 @@ class KycController extends Controller
 
         $profile = $this->profile($request);
         $logger = app(SecurityLogger::class);
-        if (!$biometric->configured()) {
+        if (! $biometric->configured()) {
             $logger->record($request, 'biometric_provider_not_configured', [], $profile, 40);
+
             return response()->json([
                 'ok' => false,
                 'message' => 'Face and liveness verification is unavailable. Verification cannot continue until the biometric provider is configured.',
@@ -228,8 +235,9 @@ class KycController extends Controller
         }
 
         $photo = $this->decodeNinPhoto((string) $profile->nin_photo);
-        if (!$photo) {
+        if (! $photo) {
             $logger->record($request, 'nin_photo_unavailable_for_match', [], $profile, 70);
+
             return response()->json(['ok' => false, 'message' => 'NIN portrait is unavailable; face verification cannot continue.'], 422);
         }
 
@@ -252,6 +260,7 @@ class KycController extends Controller
         } catch (ConnectionException|\RuntimeException|RequestException|\UnexpectedValueException $exception) {
             report($exception);
             $logger->record($request, 'biometric_provider_error', [], $profile, 55);
+
             return response()->json([
                 'ok' => false,
                 'message' => 'Face/liveness analysis could not be completed. Please try again later.',
@@ -259,8 +268,10 @@ class KycController extends Controller
         }
 
         $threshold = (float) config('services.biometric.match_threshold');
-        $passed = $result['liveness_passed'] && $result['similarity'] >= $threshold;
-        if (!$passed) {
+        $passed = $result['liveness_passed']
+            && ($result['face_match_passed'] ?? true)
+            && $result['similarity'] >= $threshold;
+        if (! $passed) {
             $profile->update([
                 'liveness_passed' => $result['liveness_passed'],
                 'face_match_passed' => false,
@@ -268,6 +279,7 @@ class KycController extends Controller
             ]);
             $logger->record($request, 'face_verification_failed', [
                 'liveness_passed' => $result['liveness_passed'],
+                'face_match_passed' => $result['face_match_passed'],
                 'similarity' => $result['similarity'],
                 'threshold' => $threshold,
             ], $profile, 85);
@@ -276,15 +288,16 @@ class KycController extends Controller
                 'ok' => false,
                 'liveness_passed' => $result['liveness_passed'],
                 'similarity' => $result['similarity'],
-                'message' => !$result['liveness_passed']
+                'message' => ! $result['liveness_passed']
                     ? 'Liveness could not be confirmed. Please try the live camera check again.'
                     : 'Your live face did not match the NIN portrait closely enough. Verification cannot continue.',
             ], 422);
         }
 
-        $path = 'kyc/selfies/' . $profile->verification_session . '.jpg';
-        if (!Storage::disk('local')->put($path, $selfieBytes)) {
+        $path = 'kyc/selfies/'.$profile->verification_session.'.jpg';
+        if (! Storage::disk('local')->put($path, $selfieBytes)) {
             $logger->record($request, 'selfie_storage_failed', [], $profile, 40);
+
             return response()->json(['ok' => false, 'message' => 'The verified selfie could not be stored securely. Please retry.'], 500);
         }
         $profile->update([
@@ -315,7 +328,7 @@ class KycController extends Controller
         ]);
 
         $profile = $this->profile($request);
-        if (!$profile->face_match_passed || !$profile->liveness_passed) {
+        if (! $profile->face_match_passed || ! $profile->liveness_passed) {
             return response()->json([
                 'ok' => false,
                 'message' => 'Complete face matching and liveness checks before uploading your NIN slip.',
@@ -327,13 +340,14 @@ class KycController extends Controller
         } catch (ConnectionException|\RuntimeException|RequestException|\UnexpectedValueException $exception) {
             report($exception);
             app(SecurityLogger::class)->record($request, 'document_analysis_provider_error', [], $profile, 55);
+
             return response()->json([
                 'ok' => false,
                 'message' => 'Document authenticity analysis is unavailable. Your verification has not advanced.',
             ], 502);
         }
 
-        if (!($result['text_matches'] ?? false)) {
+        if (! ($result['text_matches'] ?? false)) {
             $profile->update([
                 'document_text_matches' => false,
                 'document_ai_status' => 'flagged',
@@ -351,11 +365,12 @@ class KycController extends Controller
 
         $path = $data['document']->storeAs(
             'kyc/documents',
-            $profile->verification_session . '.pdf',
+            $profile->verification_session.'.pdf',
             'local',
         );
-        if (!$path) {
+        if (! $path) {
             app(SecurityLogger::class)->record($request, 'nin_slip_storage_failed', [], $profile, 40);
+
             return response()->json(['ok' => false, 'message' => 'The NIN slip could not be stored securely. Please retry.'], 500);
         }
         $aiStatus = $result['ai_status'] ?? 'review';
@@ -399,12 +414,12 @@ class KycController extends Controller
         $this->calculateRisk($profile, $request);
         $profile->refresh();
 
-        if (!$profile->nin_hash
-            || !$profile->selfie_path
-            || !$profile->face_match_passed
-            || !$profile->liveness_passed
-            || !$profile->document_path
-            || !$profile->document_text_matches
+        if (! $profile->nin_hash
+            || ! $profile->selfie_path
+            || ! $profile->face_match_passed
+            || ! $profile->liveness_passed
+            || ! $profile->document_path
+            || ! $profile->document_text_matches
             || $profile->document_ai_status !== 'clear') {
             return response()->json([
                 'ok' => false,
@@ -414,6 +429,7 @@ class KycController extends Controller
 
         if ($profile->risk_score >= 70) {
             $profile->update(['status' => 'blocked']);
+
             return response()->json([
                 'ok' => false,
                 'message' => 'Your verification was blocked for security review.',
@@ -421,10 +437,11 @@ class KycController extends Controller
         }
 
         $profile->update(['status' => 'active']);
-        Wallet::firstOrCreate(
+        $wallet = Wallet::firstOrCreate(
             ['kyc_profile_id' => $profile->id],
             ['wallet_id' => (string) Str::uuid(), 'currency' => 'USDT', 'status' => 'active'],
         );
+        $wallet->update(['status' => 'active']);
         app(SecurityLogger::class)->record($request, 'wallet_activated', [], $profile);
 
         return response()->json([
@@ -438,6 +455,7 @@ class KycController extends Controller
     {
         $profile = KycProfile::findOrFail((int) $request->session()->get('kyc_profile_id'));
         abort_if($profile->ip_address !== $request->ip(), 403, 'Verification session IP changed.');
+
         return $profile;
     }
 
@@ -453,7 +471,7 @@ class KycController extends Controller
             return null;
         }
         $image = getimagesizefromstring($bytes);
-        if (!$image || !in_array($image['mime'] ?? null, ['image/jpeg', 'image/png'], true)) {
+        if (! $image || ! in_array($image['mime'] ?? null, ['image/jpeg', 'image/png'], true)) {
             return null;
         }
 
