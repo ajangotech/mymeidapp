@@ -59,6 +59,99 @@ class SecurityAccessTest extends TestCase
         $this->get('/account')->assertRedirect('/login');
     }
 
+    public function test_incomplete_kyc_user_can_login_and_resume_without_resetting_face_attempts(): void
+    {
+        config(['session.driver' => 'database']);
+        $profile = $this->createKycLoginProfile('face', 2, '203.0.113.20');
+        $this->stubValidTotp();
+
+        $this->post('/login', ['email' => $profile->email, 'password' => 'safe-password'])
+            ->assertRedirect('/login')
+            ->assertSessionHas('login_stage', 'sms');
+        $this->post('/login/sms', ['otp' => '123456'])
+            ->assertRedirect('/login')
+            ->assertSessionHas('login_stage', 'totp');
+
+        $loginResponse = $this->post('/login/authenticator', ['code' => '654321']);
+        $loginResponse
+            ->assertRedirect('/kyc')
+            ->assertSessionHas('auth_profile_id', $profile->id)
+            ->assertSessionHas('kyc_profile_id', $profile->id);
+        $sessionCookie = $loginResponse->getCookie(config('session.cookie'));
+        $this->assertNotNull($sessionCookie);
+        $this->withCookie(config('session.cookie'), $sessionCookie->getValue());
+
+        $profile->refresh();
+        $this->assertSame('face', $profile->status);
+        $this->assertSame(2, $profile->face_verification_attempts);
+        $this->assertSame('127.0.0.1', $profile->ip_address);
+        $this->assertNotNull($profile->active_session_id);
+        $this->assertSame($profile->active_session_id, session()->getId());
+        $this->assertDatabaseHas('security_events', [
+            'event_type' => 'kyc_session_resumed_from_new_ip',
+            'kyc_profile_id' => $profile->id,
+        ]);
+
+        $this->get('/kyc')
+            ->assertOk()
+            ->assertSee('data-resume-page="3"', false)
+            ->assertSee('1 face/liveness attempt(s) remaining.');
+        $this->assertSame($profile->active_session_id, session()->getId());
+        $this->get('/account')->assertRedirect('/kyc')->assertSessionHas('auth_profile_id', $profile->id);
+
+        $this->post('/logout')
+            ->assertRedirect('/login')
+            ->assertSessionMissing('auth_profile_id');
+        $this->assertNull($profile->fresh()->active_session_id);
+    }
+
+    public function test_blocked_kyc_user_can_login_but_attempt_limit_and_account_restriction_remain(): void
+    {
+        config(['session.driver' => 'database']);
+        $profile = $this->createKycLoginProfile('blocked', 3);
+        $this->stubValidTotp();
+
+        $this->post('/login', ['email' => $profile->email, 'password' => 'safe-password'])
+            ->assertRedirect('/login');
+        $this->post('/login/sms', ['otp' => '123456'])
+            ->assertRedirect('/login');
+        $loginResponse = $this->post('/login/authenticator', ['code' => '654321']);
+        $loginResponse
+            ->assertRedirect('/kyc')
+            ->assertSessionHas('auth_profile_id', $profile->id);
+        $sessionCookie = $loginResponse->getCookie(config('session.cookie'));
+        $this->assertNotNull($sessionCookie);
+        $this->withCookie(config('session.cookie'), $sessionCookie->getValue());
+
+        $profile->refresh();
+        $this->assertSame('blocked', $profile->status);
+        $this->assertSame(3, $profile->face_verification_attempts);
+
+        $this->get('/kyc')
+            ->assertOk()
+            ->assertSee('data-profile-status="blocked"', false)
+            ->assertSee('0 face/liveness attempt(s) remaining.');
+        $this->get('/account')->assertRedirect('/kyc');
+        $this->assertSame(3, $profile->fresh()->face_verification_attempts);
+    }
+
+    public function test_kyc_profile_without_account_details_cannot_login(): void
+    {
+        $profile = KycProfile::create([
+            'verification_session' => (string) Str::uuid(),
+            'name' => 'Applicant',
+            'email' => 'nin-stage@example.test',
+            'password' => Hash::make('safe-password'),
+            'status' => 'nin',
+        ]);
+
+        $this->from('/login')
+            ->post('/login', ['email' => $profile->email, 'password' => 'safe-password'])
+            ->assertRedirect('/login')
+            ->assertSessionHasErrors('login')
+            ->assertSessionMissing('login_stage');
+    }
+
     public function test_admin_console_requires_admin_authentication(): void
     {
         $this->get('/admin')->assertRedirect('/admin/login');
@@ -380,5 +473,31 @@ class SecurityAccessTest extends TestCase
 
         $this->withServerVariables(['REMOTE_ADDR' => '8.8.8.8'])->get('/')->assertOk();
         Http::assertNothingSent();
+    }
+
+    private function createKycLoginProfile(string $status, int $attempts, ?string $ipAddress = '127.0.0.1'): KycProfile
+    {
+        return KycProfile::create([
+            'verification_session' => (string) Str::uuid(),
+            'name' => 'KYC Applicant',
+            'email' => 'kyc-applicant@example.test',
+            'password' => Hash::make('safe-password'),
+            'status' => $status,
+            'face_verification_attempts' => $attempts,
+            'totp_secret' => 'ABCDEFGHIJKLMNOP',
+            'totp_confirmed_at' => now(),
+            'ip_address' => $ipAddress,
+        ]);
+    }
+
+    private function stubValidTotp(): void
+    {
+        $this->app->instance(Totp::class, new class extends Totp
+        {
+            public function matchingCounter(string $secret, string $code, ?int $timestamp = null): ?int
+            {
+                return 100;
+            }
+        });
     }
 }

@@ -36,6 +36,8 @@ The admin console includes KYC/risk status, security attempts, event history, wa
 
 Face/liveness verification allows three failed biometric analyses for a NIN-bound profile. Camera errors and biometric-provider outages do not consume an attempt; after the third failed result the session is blocked. The applicant can resume an in-progress verification after reloading the page.
 
+Applicants who have saved their account credentials can complete login and two-factor authentication before KYC is complete. Their limited session returns them to KYC; wallet/account access remains unavailable until approval. Login does not clear or increase the face-attempt limit.
+
 Administrators can end individual user/admin login sessions and reset a KYC session. Resetting rotates the verification-session ID, removes uploaded selfie/document files and NIN identity data, clears verification results and failed-attempt counts, revokes the account login, and suspends the linked wallet without deleting its balance or audit events.
 
 This is a development prototype. Replace the fixed SMS code with a real SMS delivery provider and validate the biometric pipeline against representative devices and spoof attacks before relying on results for high-assurance identity decisions. DeepFace models are downloaded on first use; warm the service before enabling applicant traffic.

@@ -19,7 +19,7 @@
         <div class="panel-icon"><i class="bi bi-shield-lock"></i></div>
         @if($stage === 'credentials')
             <span class="auth-kicker">Secure access</span><h1>Welcome back</h1>
-            <p>Sign in with your verified account. SMS and authenticator verification are required.</p>
+            <p>Sign in with your account. SMS and authenticator verification are required. If KYC is incomplete, you will be directed to continue it.</p>
             <form method="post" action="{{ route('login.submit') }}">
                 @csrf
                 <label class="form-label">Email address</label><input class="form-control mb-3" type="email" name="email" required autocomplete="username">
