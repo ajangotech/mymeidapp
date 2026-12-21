@@ -1,5 +1,7 @@
 import QRCode from 'qrcode';
 
+const main = document.querySelector('.kyc-main');
+
 document.querySelectorAll('[data-totp-uri]').forEach((canvas) => {
     QRCode.toCanvas(canvas, canvas.dataset.totpUri, {
         width: 200,
@@ -116,6 +118,13 @@ async function startCamera(){
     }
 }
 
+function stopCamera(){
+    cameraStream?.getTracks().forEach(track=>track.stop());
+    cameraStream=null;
+    const video=document.getElementById('camera');
+    if(video)video.srcObject=null;
+}
+
 function canvasBlob(canvas,type='image/jpeg',quality=.9){
     return new Promise((resolve,reject)=>{
         canvas.toBlob(blob=>blob?resolve(blob):reject(new Error('Could not capture a camera frame.')),type,quality);
@@ -143,6 +152,10 @@ function recordLivenessClip(stream){
 }
 
 document.getElementById('captureSelfie')?.addEventListener('click',async()=>{
+    if(main?.dataset.profileStatus==='blocked'){
+        showAlert('This verification session is blocked. Contact support or an administrator.');
+        return;
+    }
     const video=document.getElementById('camera');
     if(!document.getElementById('biometricConsent').checked){
         showAlert('Consent to the live face and liveness analysis before continuing.');
@@ -163,6 +176,7 @@ document.getElementById('captureSelfie')?.addEventListener('click',async()=>{
     const ninPreview=document.getElementById('ninPhotoPreview');
     const previousPreview=livePreview.dataset.objectUrl;
     if(previousPreview)URL.revokeObjectURL(previousPreview);
+    let attemptBlocked=false;
     try{
         const selfieBlob=await canvasBlob(canvas);
         const previewUrl=URL.createObjectURL(selfieBlob);
@@ -181,6 +195,17 @@ document.getElementById('captureSelfie')?.addEventListener('click',async()=>{
             body:formData
         });
         const result=await response.json();
+        const remaining=result.attempts_remaining;
+        if(Number.isInteger(remaining)){
+            document.getElementById('faceAttemptsRemaining').textContent=`${remaining} face/liveness attempt(s) remaining.`;
+        }
+        if(result.blocked){
+            attemptBlocked=true;
+            document.getElementById('challengeText').textContent='You have used all face/liveness attempts. An administrator must review your session.';
+            document.getElementById('faceAttemptsRemaining').textContent='No face/liveness attempts remaining.';
+            button.disabled=true;
+            stopCamera();
+        }
         if(!response.ok||!result.ok){
             analysisStatus.textContent=result.similarity!==undefined
                 ?`Match score ${result.similarity}%. ${result.message||'Verification did not pass.'}`
@@ -189,14 +214,16 @@ document.getElementById('captureSelfie')?.addEventListener('click',async()=>{
         }
         analysisStatus.textContent=`Liveness passed · Face match ${result.similarity}%`;
         analysis.classList.add('analysis-passed');
-        cameraStream?.getTracks().forEach(track=>track.stop());
+        stopCamera();
         goPage(4);
     }catch(error){
         analysis.classList.remove('analysis-passed');
         showAlert(error.message);
     }finally{
-        button.disabled=false;
-        document.getElementById('challengeText').textContent='Look at the camera, then slowly turn your head left and right when prompted.';
+        button.disabled=attemptBlocked;
+        if(!attemptBlocked){
+            document.getElementById('challengeText').textContent='Look at the camera, then slowly turn your head left and right when prompted.';
+        }
     }
 });
 
@@ -239,3 +266,17 @@ document.getElementById('activateWallet')?.addEventListener('click',async()=>{
         document.getElementById('activateWallet').disabled=true;
     }catch(error){showAlert(error.message)}
 });
+
+const resumePage=Number(main?.dataset.resumePage||0);
+const captureButton=document.getElementById('captureSelfie');
+if(main?.dataset.profileStatus==='blocked'||Number(main?.dataset.faceAttempts||0)>=3){
+    if(captureButton)captureButton.disabled=true;
+    const attemptsNote=document.getElementById('faceAttemptsRemaining');
+    if(attemptsNote)attemptsNote.textContent='No face/liveness attempts remaining.';
+    const challengeText=document.getElementById('challengeText');
+    if(challengeText)challengeText.textContent='All face/liveness attempts are used. Contact support or an administrator to reset your session.';
+}
+if(resumePage>0){
+    goPage(resumePage);
+    if(resumePage===3&&main?.dataset.profileStatus!=='blocked')startCamera();
+}

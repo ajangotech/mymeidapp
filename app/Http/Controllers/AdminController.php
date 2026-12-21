@@ -286,6 +286,7 @@ class AdminController extends Controller
                 'liveness_passed' => false,
                 'face_match_passed' => false,
                 'face_similarity' => null,
+                'face_verification_attempts' => 0,
                 'document_text_matches' => false,
                 'document_ai_status' => 'pending',
                 'document_ai_score' => null,

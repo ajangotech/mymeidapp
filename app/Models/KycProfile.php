@@ -14,7 +14,7 @@ class KycProfile extends Model
         'document_path', 'status', 'risk_score', 'risk_flags', 'device_hash', 'ip_address',
         'user_agent', 'totp_secret', 'totp_confirmed_at', 'active_session_id', 'last_login_at',
         'locked_until', 'last_totp_counter', 'liveness_passed', 'face_match_passed',
-        'face_similarity', 'document_text_matches', 'document_ai_status', 'document_ai_score',
+        'face_similarity', 'face_verification_attempts', 'document_text_matches', 'document_ai_status', 'document_ai_score',
         'document_metadata',
     ];
 

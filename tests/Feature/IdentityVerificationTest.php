@@ -53,6 +53,84 @@ class IdentityVerificationTest extends TestCase
             'kyc_profile_id' => $profile->id,
         ]);
         $this->assertNull($profile->fresh()->selfie_path);
+        $this->assertSame(0, $profile->fresh()->face_verification_attempts);
+    }
+
+    public function test_biometric_provider_error_does_not_consume_a_face_attempt(): void
+    {
+        config([
+            'services.biometric.url' => 'https://biometric.example/verify',
+            'services.biometric.token' => 'test-token',
+        ]);
+        Http::fake(['biometric.example/*' => Http::response(['detail' => 'temporarily unavailable'], 503)]);
+        $profile = $this->profileWithPortrait();
+
+        $this->withSession(['kyc_profile_id' => $profile->id])
+            ->post('/kyc/selfie', $this->liveCapture())
+            ->assertStatus(502)
+            ->assertJsonPath('ok', false);
+
+        $this->assertSame(0, $profile->fresh()->face_verification_attempts);
+    }
+
+    public function test_two_face_failures_are_allowed_but_the_third_blocks_further_attempts(): void
+    {
+        config([
+            'services.biometric.url' => 'https://biometric.example/verify',
+            'services.biometric.token' => 'test-token',
+            'services.biometric.match_threshold' => 85,
+        ]);
+        Http::preventStrayRequests();
+        Http::fake([
+            'biometric.example/*' => Http::sequence()
+                ->push(['liveness_passed' => true, 'similarity' => 42.5], 200)
+                ->push(['liveness_passed' => true, 'similarity' => 42.5], 200)
+                ->push(['liveness_passed' => true, 'similarity' => 42.5], 200),
+        ]);
+        $profile = $this->profileWithPortrait();
+
+        $this->withSession(['kyc_profile_id' => $profile->id])
+            ->post('/kyc/selfie', $this->liveCapture())
+            ->assertUnprocessable()
+            ->assertJsonPath('attempts_used', 1)
+            ->assertJsonPath('attempts_remaining', 2);
+
+        $this->withSession(['kyc_profile_id' => $profile->id])
+            ->post('/kyc/selfie', $this->liveCapture())
+            ->assertUnprocessable()
+            ->assertJsonPath('attempts_used', 2)
+            ->assertJsonPath('attempts_remaining', 1);
+
+        $this->withSession(['kyc_profile_id' => $profile->id])
+            ->post('/kyc/selfie', $this->liveCapture())
+            ->assertStatus(423)
+            ->assertJsonPath('blocked', true)
+            ->assertJsonPath('attempts_used', 3)
+            ->assertJsonPath('attempts_remaining', 0);
+
+        $this->withSession(['kyc_profile_id' => $profile->id])
+            ->post('/kyc/selfie', $this->liveCapture())
+            ->assertStatus(423);
+
+        $this->assertSame(3, $profile->fresh()->face_verification_attempts);
+        $this->assertSame('blocked', $profile->fresh()->status);
+        Http::assertSentCount(3);
+    }
+
+    public function test_kyc_page_resumes_at_the_saved_face_step_with_attempts_remaining(): void
+    {
+        $profile = $this->profileWithPortrait();
+        $profile->update([
+            'face_verification_attempts' => 2,
+            'status' => 'face',
+        ]);
+
+        $this->withSession(['kyc_profile_id' => $profile->id])
+            ->get('/kyc')
+            ->assertOk()
+            ->assertSee('data-resume-page="3"', false)
+            ->assertSee('data-face-attempts="2"', false)
+            ->assertSee('1 face/liveness attempt(s) remaining.');
     }
 
     public function test_low_face_similarity_blocks_the_next_kyc_step(): void
@@ -164,6 +242,94 @@ class IdentityVerificationTest extends TestCase
         $this->assertFalse($mismatched['text_matches']);
     }
 
+    public function test_document_endpoint_uses_authenticity_provider_and_marks_clear_document_verified(): void
+    {
+        config([
+            'services.document_analysis.url' => 'https://documents.example/analyze',
+            'services.document_analysis.token' => 'document-token',
+            'services.document_analysis.confidence_threshold' => 90,
+        ]);
+        Http::preventStrayRequests();
+        Http::fake([
+            'documents.example/*' => Http::response([
+                'ai_generated' => false,
+                'confidence' => 98,
+                'extracted_name' => 'Abdurrahim Yahya',
+                'extracted_nin' => '32053500189',
+            ], 200),
+        ]);
+        Storage::fake('local');
+        $profile = KycProfile::create([
+            'verification_session' => (string) Str::uuid(),
+            'name' => 'Abdurrahim Yahya',
+            'first_name' => 'Abdurrahim',
+            'last_name' => 'Yahya',
+            'nin' => '32053500189',
+            'status' => 'document',
+            'face_match_passed' => true,
+            'liveness_passed' => true,
+            'ip_address' => '127.0.0.1',
+        ]);
+
+        $this->withSession(['kyc_profile_id' => $profile->id])
+            ->post('/kyc/document', [
+                'document' => UploadedFile::fake()->createWithContent(
+                    'nin-slip.pdf',
+                    $this->pdf('ABDURRAHIM YAHYA 32053500189'),
+                ),
+                'consent' => '1',
+            ])
+            ->assertOk()
+            ->assertJsonPath('ok', true)
+            ->assertJsonPath('step', 'review')
+            ->assertJsonPath('requires_review', false);
+
+        $profile->refresh();
+        $this->assertTrue($profile->document_text_matches);
+        $this->assertSame('clear', $profile->document_ai_status);
+        $this->assertSame('verified', $profile->status);
+        Storage::disk('local')->assertExists($profile->document_path);
+        Http::assertSent(fn (Request $request) => $request->url() === 'https://documents.example/analyze'
+            && $request->hasHeader('Authorization', 'Bearer document-token')
+            && $request->hasFile('document'));
+    }
+
+    public function test_document_endpoint_saves_matching_slip_for_manual_review_without_provider(): void
+    {
+        config(['services.document_analysis.url' => null, 'services.document_analysis.token' => null]);
+        Storage::fake('local');
+        $profile = KycProfile::create([
+            'verification_session' => (string) Str::uuid(),
+            'name' => 'Abdurrahim Yahya',
+            'first_name' => 'Abdurrahim',
+            'last_name' => 'Yahya',
+            'nin' => '32053500189',
+            'status' => 'document',
+            'face_match_passed' => true,
+            'liveness_passed' => true,
+            'ip_address' => '127.0.0.1',
+        ]);
+
+        $this->withSession(['kyc_profile_id' => $profile->id])
+            ->post('/kyc/document', [
+                'document' => UploadedFile::fake()->createWithContent(
+                    'nin-slip.pdf',
+                    $this->pdf('ABDURRAHIM YAHYA 32053500189'),
+                ),
+                'consent' => '1',
+            ])
+            ->assertStatus(202)
+            ->assertJsonPath('ok', true)
+            ->assertJsonPath('requires_review', true);
+
+        $this->assertSame('review', $profile->fresh()->status);
+        $this->assertSame('review', $profile->fresh()->document_ai_status);
+        $this->assertDatabaseHas('security_events', [
+            'event_type' => 'nin_slip_manual_review_required',
+            'kyc_profile_id' => $profile->id,
+        ]);
+    }
+
     private function profileWithPortrait(): KycProfile
     {
         return KycProfile::create([
@@ -171,6 +337,7 @@ class IdentityVerificationTest extends TestCase
             'name' => 'Applicant',
             'ip_address' => '127.0.0.1',
             'nin_photo' => self::PNG,
+            'status' => 'face',
         ]);
     }
 

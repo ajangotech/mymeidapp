@@ -196,6 +196,7 @@ class SecurityAccessTest extends TestCase
             'active_session_id' => $sessionId,
             'face_match_passed' => true,
             'liveness_passed' => true,
+            'face_verification_attempts' => 3,
         ]);
         Wallet::create([
             'kyc_profile_id' => $profile->id,
@@ -228,6 +229,7 @@ class SecurityAccessTest extends TestCase
         $this->assertNull($profile->nin_photo);
         $this->assertFalse($profile->face_match_passed);
         $this->assertFalse($profile->liveness_passed);
+        $this->assertSame(0, $profile->face_verification_attempts);
         $this->assertNull($profile->active_session_id);
         Storage::disk('local')->assertMissing($selfiePath);
         Storage::disk('local')->assertMissing($documentPath);
@@ -299,11 +301,35 @@ class SecurityAccessTest extends TestCase
         ]);
     }
 
+    public function test_trusted_reverse_proxy_forwarded_ip_is_used_for_ip_rules(): void
+    {
+        IpRule::create(['ip_address' => '8.8.8.8', 'action' => 'block', 'reason' => 'blocked visitor']);
+
+        $this->withServerVariables([
+            'REMOTE_ADDR' => '127.0.0.1',
+            'HTTP_X_FORWARDED_FOR' => '8.8.8.8',
+        ])->get('/')->assertForbidden();
+
+        $this->assertDatabaseHas('security_events', [
+            'event_type' => 'ip_blocked',
+            'ip_address' => '8.8.8.8',
+        ]);
+    }
+
     public function test_configured_vpn_signal_is_blocked_on_first_page_visit(): void
     {
-        config(['security.ipinfo_token' => 'test-token', 'security.ip_risk_fail_closed' => false]);
+        config([
+            'security.ipinfo_token' => 'test-token',
+            'security.ipinfo_api_mode' => 'plus',
+            'security.ip_risk_fail_closed' => false,
+        ]);
         Cache::flush();
-        Http::fake(['ipinfo.io/*' => Http::response(['vpn' => true, 'proxy' => false, 'tor' => false], 200)]);
+        Http::fake(['api.ipinfo.io/*' => Http::response([
+            'is_vpn' => true,
+            'is_proxy' => false,
+            'is_tor' => false,
+            'is_relay' => false,
+        ], 200)]);
 
         $this->withServerVariables(['REMOTE_ADDR' => '8.8.8.8'])
             ->get('/')
@@ -313,14 +339,43 @@ class SecurityAccessTest extends TestCase
             'event_type' => 'vpn_or_proxy_blocked',
             'ip_address' => '8.8.8.8',
         ]);
-        Http::assertSent(fn ($request) => str_contains($request->url(), 'ipinfo.io/8.8.8.8/privacy'));
+        Http::assertSent(fn ($request) => str_contains($request->url(), 'api.ipinfo.io/lookup/8.8.8.8/anonymous')
+            && str_contains($request->url(), 'token=test-token'));
+    }
+
+    public function test_ipinfo_auto_mode_falls_back_to_core_anonymous_response(): void
+    {
+        config(['security.ipinfo_token' => 'test-token', 'security.ipinfo_api_mode' => 'auto']);
+        Cache::flush();
+        Http::fake([
+            'api.ipinfo.io/lookup/8.8.8.8/anonymous*' => Http::response([], 404),
+            'api.ipinfo.io/lookup/8.8.8.8*' => Http::response([
+                'is_anonymous' => true,
+                'is_hosting' => false,
+            ], 200),
+        ]);
+
+        $this->withServerVariables(['REMOTE_ADDR' => '8.8.8.8'])
+            ->get('/')
+            ->assertForbidden();
+
+        $this->assertDatabaseHas('security_events', [
+            'event_type' => 'vpn_or_proxy_blocked',
+            'ip_address' => '8.8.8.8',
+        ]);
+        Http::assertSentCount(2);
     }
 
     public function test_explicit_ip_allow_rule_overrides_provider_vpn_signal(): void
     {
         config(['security.ipinfo_token' => 'test-token']);
         Cache::flush();
-        Http::fake(['ipinfo.io/*' => Http::response(['vpn' => true], 200)]);
+        Http::fake(['api.ipinfo.io/*' => Http::response([
+            'is_vpn' => true,
+            'is_proxy' => false,
+            'is_tor' => false,
+            'is_relay' => false,
+        ], 200)]);
         IpRule::create(['ip_address' => '8.8.8.8', 'action' => 'allow', 'reason' => 'approved office']);
 
         $this->withServerVariables(['REMOTE_ADDR' => '8.8.8.8'])->get('/')->assertOk();

@@ -22,7 +22,10 @@
         </div>
     </header>
 
-    <main class="kyc-main">
+    <main class="kyc-main"
+          data-resume-page="{{ $resumePage }}"
+          data-face-attempts="{{ (int) ($profile?->face_verification_attempts ?? 0) }}"
+          data-profile-status="{{ $profile?->status ?? 'started' }}">
         <div class="container-xl">
             <div class="row g-4">
                 <aside class="col-lg-3">
@@ -83,15 +86,15 @@
                             </div>
                             <form id="detailsForm" novalidate>
                                 <div class="row g-3">
-                                    <div class="col-md-6"><label class="form-label">Account name</label><input class="form-control" name="name" required></div>
-                                    <div class="col-md-6"><label class="form-label">Email address</label><input class="form-control" type="email" name="email" required></div>
-                                    <div class="col-md-6"><label class="form-label">Phone number</label><input class="form-control" name="phone" id="phoneField" required></div>
-                                    <div class="col-md-6"><label class="form-label">Nationality</label><input class="form-control" name="nationality" value="Nigerian" required></div>
-                                    <div class="col-md-6"><label class="form-label">Country of residence</label><input class="form-control" name="country" value="Nigeria" required></div>
-                                    <div class="col-md-6"><label class="form-label">State of residence</label><input class="form-control" name="residence_state" id="stateField" required></div>
-                                    <div class="col-md-6"><label class="form-label">City</label><input class="form-control" name="city" id="cityField" required></div>
+                                    <div class="col-md-6"><label class="form-label">Account name</label><input class="form-control" name="name" value="{{ old('name', trim(implode(' ', array_filter([$profile?->first_name, $profile?->middle_name, $profile?->last_name])))) }}" required></div>
+                                    <div class="col-md-6"><label class="form-label">Email address</label><input class="form-control" type="email" name="email" value="{{ old('email', $profile?->email) }}" required></div>
+                                    <div class="col-md-6"><label class="form-label">Phone number</label><input class="form-control" name="phone" id="phoneField" value="{{ old('phone', $profile?->phone) }}" required></div>
+                                    <div class="col-md-6"><label class="form-label">Nationality</label><input class="form-control" name="nationality" value="{{ old('nationality', $profile?->nationality ?: 'Nigerian') }}" required></div>
+                                    <div class="col-md-6"><label class="form-label">Country of residence</label><input class="form-control" name="country" value="{{ old('country', $profile?->country ?: 'Nigeria') }}" required></div>
+                                    <div class="col-md-6"><label class="form-label">State of residence</label><input class="form-control" name="residence_state" id="stateField" value="{{ old('residence_state', $profile?->residence_state) }}" required></div>
+                                    <div class="col-md-6"><label class="form-label">City</label><input class="form-control" name="city" id="cityField" value="{{ old('city', $profile?->city) }}" required></div>
                                     <div class="col-md-6"><label class="form-label">Password</label><input class="form-control" type="password" name="password" minlength="8" required></div>
-                                    <div class="col-12"><label class="form-label">Residential address</label><input class="form-control" name="address" id="addressField" required></div>
+                                    <div class="col-12"><label class="form-label">Residential address</label><input class="form-control" name="address" id="addressField" value="{{ old('address', $profile?->address) }}" required></div>
                                     <div class="col-md-6"><label class="form-label">Confirm password</label><input class="form-control" type="password" name="password_confirmation" required></div>
                                     <div class="col-md-6 d-flex align-items-end"><label class="consent-box mb-2"><input type="checkbox" name="terms" value="1" required><span>I accept the terms and privacy policy.</span></label></div>
                                 </div>
@@ -115,6 +118,7 @@
                                 <span id="challengeText">Look at the camera, then slowly turn your head left and right when prompted.</span>
                                 <button class="btn btn-next" id="captureSelfie" type="button">Record and compare <i class="bi bi-camera"></i></button>
                             </div>
+                            <small class="d-block text-muted mt-2" id="faceAttemptsRemaining">{{ max(0, 3 - (int) ($profile?->face_verification_attempts ?? 0)) }} face/liveness attempt(s) remaining.</small>
                             <div class="face-analysis d-none" id="faceAnalysis">
                                 <div class="face-analysis-title"><i class="bi bi-cpu"></i><strong>Identity analysis</strong><span id="faceAnalysisStatus">Preparing secure comparison…</span></div>
                                 <div class="face-comparison">
@@ -143,12 +147,34 @@
 
                         <div class="kyc-page" data-page="5">
                             <div class="success-state">
-                                <div class="success-ring"><i class="bi bi-check2"></i></div>
-                                <span>Verification complete</span>
-                                <h1>Your wallet is secure</h1>
-                                <p id="verificationSummary">Identity and security checks have passed. You can now activate your wallet.</p>
-                                <div class="review-notice d-none" id="reviewNotice"><i class="bi bi-hourglass-split"></i><strong>Manual review required</strong><span>Your document text matches, but an authenticity verdict is pending. Wallet activation is paused until an administrator reviews it.</span></div>
-                                <button class="btn btn-next" id="activateWallet" type="button">Activate wallet <i class="bi bi-wallet2"></i></button>
+                                @if($profile?->status === 'blocked')
+                                    <div class="success-ring"><i class="bi bi-shield-exclamation"></i></div>
+                                    <span>Verification blocked</span>
+                                    <h1>Administrator review required</h1>
+                                    <p>Your verification is blocked. Contact support if you believe this is a mistake.</p>
+                                @elseif($profile?->status === 'review' && $profile?->document_ai_status === 'flagged')
+                                    <div class="success-ring"><i class="bi bi-shield-exclamation"></i></div>
+                                    <span>Document flagged</span>
+                                    <h1>Administrator review required</h1>
+                                    <p>The authenticity analysis flagged this document. It cannot be used to activate a wallet automatically.</p>
+                                @elseif($profile?->status === 'review')
+                                    <div class="success-ring"><i class="bi bi-hourglass-split"></i></div>
+                                    <span>Manual review pending</span>
+                                    <h1>Your NIN slip is awaiting review</h1>
+                                    <p>Your document contents matched, but automated authenticity analysis was unavailable or inconclusive. Wallet activation is paused until an administrator reviews it.</p>
+                                @elseif($profile?->status === 'active')
+                                    <div class="success-ring"><i class="bi bi-check2"></i></div>
+                                    <span>Verification complete</span>
+                                    <h1>Your wallet is active</h1>
+                                    <p>Your identity checks passed and your wallet is active.</p>
+                                @else
+                                    <div class="success-ring"><i class="bi bi-check2"></i></div>
+                                    <span>Verification complete</span>
+                                    <h1>Your wallet is secure</h1>
+                                    <p id="verificationSummary">Identity and security checks have passed. You can now activate your wallet.</p>
+                                    <div class="review-notice d-none" id="reviewNotice"><i class="bi bi-hourglass-split"></i><strong>Manual review required</strong><span>Your document text matches, but an authenticity verdict is pending. Wallet activation is paused until an administrator reviews it.</span></div>
+                                    <button class="btn btn-next" id="activateWallet" type="button">Activate wallet <i class="bi bi-wallet2"></i></button>
+                                @endif
                             </div>
                         </div>
                     </div>

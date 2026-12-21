@@ -10,6 +10,7 @@ use App\Services\SecurityLogger;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
@@ -24,7 +25,17 @@ class KycController extends Controller
             $profile = KycProfile::find($request->session()->get('kyc_profile_id'));
         }
 
-        return view('kyc', compact('profile'));
+        $resumePage = match ($profile?->status) {
+            'nin' => 1,
+            'details' => 2,
+            'face' => 3,
+            'document' => 4,
+            'review', 'verified', 'active' => 5,
+            'blocked' => $profile->face_verification_attempts >= 3 ? 3 : 5,
+            default => 0,
+        };
+
+        return view('kyc', compact('profile', 'resumePage'));
     }
 
     public function start(Request $request)
@@ -64,6 +75,21 @@ class KycController extends Controller
 
         $profile = $this->profile($request);
         $ninHash = hash_hmac('sha256', $data['nin'], config('security.nin_hash_key'));
+
+        if ($profile->status === 'blocked') {
+            return response()->json([
+                'ok' => false,
+                'blocked' => true,
+                'message' => 'This verification is blocked. Please contact support.',
+            ], 423);
+        }
+
+        if ($profile->nin_hash && ! hash_equals($profile->nin_hash, $ninHash)) {
+            return response()->json([
+                'ok' => false,
+                'message' => 'The NIN cannot be changed during this verification session.',
+            ], 422);
+        }
 
         $existing = KycProfile::where('nin_hash', $ninHash)
             ->where('id', '!=', $profile->id)
@@ -225,6 +251,22 @@ class KycController extends Controller
 
         $profile = $this->profile($request);
         $logger = app(SecurityLogger::class);
+        if ($profile->status === 'blocked' || $profile->face_verification_attempts >= 3) {
+            return response()->json([
+                'ok' => false,
+                'blocked' => true,
+                'attempts_used' => (int) $profile->face_verification_attempts,
+                'attempts_remaining' => 0,
+                'message' => 'Three face and liveness attempts have been used. Please contact support.',
+            ], 423);
+        }
+        if ($profile->status !== 'face') {
+            return response()->json([
+                'ok' => false,
+                'message' => 'Complete NIN verification and personal details before the face check.',
+            ], 409);
+        }
+
         if (! $biometric->configured()) {
             $logger->record($request, 'biometric_provider_not_configured', [], $profile, 40);
 
@@ -272,26 +314,53 @@ class KycController extends Controller
             && ($result['face_match_passed'] ?? true)
             && $result['similarity'] >= $threshold;
         if (! $passed) {
-            $profile->update([
-                'liveness_passed' => $result['liveness_passed'],
-                'face_match_passed' => false,
-                'face_similarity' => $result['similarity'],
-            ]);
+            $attemptsUsed = DB::transaction(function () use ($profile, $result): int {
+                $lockedProfile = KycProfile::query()
+                    ->whereKey($profile->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                if ($lockedProfile->status === 'blocked' || $lockedProfile->face_verification_attempts >= 3) {
+                    return (int) $lockedProfile->face_verification_attempts;
+                }
+
+                $attempts = (int) $lockedProfile->face_verification_attempts + 1;
+                $lockedProfile->update([
+                    'liveness_passed' => $result['liveness_passed'],
+                    'face_match_passed' => false,
+                    'face_similarity' => $result['similarity'],
+                    'face_verification_attempts' => $attempts,
+                    'status' => $attempts >= 3 ? 'blocked' : 'face',
+                ]);
+
+                return $attempts;
+            });
+            $attemptsRemaining = max(0, 3 - $attemptsUsed);
+            $blocked = $attemptsRemaining === 0;
             $logger->record($request, 'face_verification_failed', [
                 'liveness_passed' => $result['liveness_passed'],
                 'face_match_passed' => $result['face_match_passed'],
                 'similarity' => $result['similarity'],
                 'threshold' => $threshold,
+                'attempts_used' => $attemptsUsed,
             ], $profile, 85);
+
+            $failureMessage = ! $result['liveness_passed']
+                ? 'Liveness could not be confirmed.'
+                : 'Your live face did not match the NIN portrait closely enough.';
+            $message = $blocked
+                ? 'Three face and liveness attempts have been used. Please contact support.'
+                : $failureMessage.' '.$attemptsRemaining.' attempt'.($attemptsRemaining === 1 ? '' : 's').' remaining.';
 
             return response()->json([
                 'ok' => false,
+                'blocked' => $blocked,
+                'attempts_used' => $attemptsUsed,
+                'attempts_remaining' => $attemptsRemaining,
                 'liveness_passed' => $result['liveness_passed'],
                 'similarity' => $result['similarity'],
-                'message' => ! $result['liveness_passed']
-                    ? 'Liveness could not be confirmed. Please try the live camera check again.'
-                    : 'Your live face did not match the NIN portrait closely enough. Verification cannot continue.',
-            ], 422);
+                'message' => $message,
+            ], $blocked ? 423 : 422);
         }
 
         $path = 'kyc/selfies/'.$profile->verification_session.'.jpg';

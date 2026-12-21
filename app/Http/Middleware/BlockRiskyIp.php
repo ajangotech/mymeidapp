@@ -2,16 +2,19 @@
 
 namespace App\Http\Middleware;
 
-use Closure;
 use App\Models\IpRule;
+use App\Services\IpRiskDetectionService;
 use App\Services\SecurityLogger;
+use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\Response;
 
 class BlockRiskyIp
 {
+    public function __construct(private IpRiskDetectionService $ipRiskDetection) {}
+
     /**
      * Handle an incoming request.
      *
@@ -28,44 +31,55 @@ class BlockRiskyIp
             return $this->deny($request, 'ip_blocked', ['reason' => $rule->reason], 90);
         }
 
-        $token = config('security.ipinfo_token');
-        if (!$token) {
-            if (config('security.ip_risk_fail_closed')) {
-                return $this->deny($request, 'ip_risk_provider_not_configured', [], 70);
-            }
-            return $next($request);
-        }
         if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
             return $next($request);
         }
 
-        $risk = Cache::remember('ip-risk:' . $ip, now()->addHours(6), function () use ($ip, $token) {
-            try {
-                $response = Http::acceptJson()
-                    ->timeout(3)
-                    ->get('https://ipinfo.io/' . urlencode($ip) . '/privacy', ['token' => $token]);
-
-                if (!$response->successful()) {
-                    return ['available' => false];
-                }
-
-                return ['available' => true] + $response->json();
-            } catch (\Throwable $exception) {
-                report($exception);
-                return ['available' => false];
+        if (! $this->ipRiskDetection->lookupConfigured()) {
+            if (config('security.ip_risk_fail_closed')) {
+                return $this->deny($request, 'ip_risk_provider_not_configured', [], 70);
             }
-        });
 
-        if (($risk['available'] ?? false) && (($risk['vpn'] ?? false) || ($risk['proxy'] ?? false) || ($risk['tor'] ?? false))) {
+            if (Cache::add('ip-risk-unconfigured-warning', true, now()->addHour())) {
+                Log::warning('IP risk detection skipped because IPINFO_TOKEN is not configured.');
+            }
+
+            return $next($request);
+        }
+
+        $mode = config('security.ipinfo_api_mode', 'auto');
+        $cacheKey = 'ip-risk-v2:'.$mode.':'.$ip;
+        $risk = Cache::get($cacheKey);
+        if (! is_array($risk)) {
+            $risk = $this->ipRiskDetection->lookup($ip);
+            if ($risk['available'] ?? false) {
+                Cache::put($cacheKey, $risk, now()->addMinutes(30));
+            }
+        }
+
+        if (! ($risk['available'] ?? false) && config('security.ip_risk_fail_closed')) {
+            return $this->deny($request, 'ip_risk_provider_unavailable', [
+                'mode' => $mode,
+            ], 70);
+        }
+
+        $isAnonymous = ($risk['vpn'] ?? false)
+            || ($risk['proxy'] ?? false)
+            || ($risk['tor'] ?? false)
+            || ($risk['relay'] ?? false)
+            || ($risk['anonymous'] ?? false);
+
+        if (($risk['available'] ?? false) && $isAnonymous) {
             return $this->deny($request, 'vpn_or_proxy_blocked', [
                 'vpn' => (bool) ($risk['vpn'] ?? false),
                 'proxy' => (bool) ($risk['proxy'] ?? false),
                 'tor' => (bool) ($risk['tor'] ?? false),
+                'relay' => (bool) ($risk['relay'] ?? false),
+                'anonymous' => (bool) ($risk['anonymous'] ?? false),
+                'hosting' => (bool) ($risk['hosting'] ?? false),
+                'provider_mode' => $risk['mode'] ?? $mode,
+                'service' => $risk['service'] ?? null,
             ], 85);
-        }
-
-        if (!($risk['available'] ?? true) && config('security.ip_risk_fail_closed')) {
-            return $this->deny($request, 'ip_risk_provider_unavailable', [], 70);
         }
 
         return $next($request);
