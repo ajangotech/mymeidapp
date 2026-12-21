@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 
 from deepface import DeepFace
-from deepface.modules.exceptions import SpoofDetected
+from deepface.modules.exceptions import FaceNotDetected, SpoofDetected
 
 from fastapi import (
     FastAPI,
@@ -265,6 +265,16 @@ def inspect_liveness(
                     "reason": "Spoof detection failed.",
                 }
 
+            except FaceNotDetected:
+                logger.info("Liveness rejected: no face detected in a sampled video frame.")
+                return {
+                    "passed": False,
+                    "reason": (
+                        "Your face could not be detected clearly throughout the video. "
+                        "Keep your face centered and visible, then try again."
+                    ),
+                }
+
             if len(analysis) != 1:
                 return {
                     "passed": False,
@@ -438,6 +448,17 @@ def analyze_captures(
                 "Biometric verification passed."
                 if face_match_passed
                 else "Face matching failed."
+            ),
+        }
+
+    except FaceNotDetected:
+        return {
+            "liveness_passed": True,
+            "face_match_passed": False,
+            "similarity": 0.0,
+            "message": (
+                "A clear face could not be detected in the selfie or ID photo. "
+                "Use clear, front-facing images and try again."
             ),
         }
 
